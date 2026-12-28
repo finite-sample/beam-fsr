@@ -1,82 +1,82 @@
 # Usage: Rscript R/report.R
-# Reads results/raw, writes results/summary.csv and figures/rte.png, and
-# rewrites the README block between the results markers, so every number in
-# the README comes from the saved simulations.
 suppressMessages(library(ggplot2))
+source("R/design.R")
+source("R/contrasts.R")
 
-# Cells at p > 30 have no best_subset or bicreg columns; fill them with NA.
-cells <- lapply(list.files("results/raw", full.names = TRUE), readRDS)
-cols <- unique(unlist(lapply(cells, names)))
-res <- do.call(rbind, lapply(cells, function(d) {
-  d[setdiff(cols, names(d))] <- NA
-  d[cols]
+res <- read.csv("results/risks.csv")
+check_draws(res)
+methods <- c(fsr = "Forward stepwise", beam_best = "Best beam member",
+             beam_bic = "BIC-weighted beam", relaxed_lasso = "Relaxed lasso")
+summ <- do.call(rbind, lapply(split(res, list(res$p, res$snr)), function(x) {
+  do.call(rbind, lapply(names(methods), function(m) paired(x, m)))
 }))
-methods <- c(beam_best = "Beam, best member", beam_avg = "Beam, average",
-             beam_bic = "Beam, BIC-weighted average",
-             bag_fsr = "Bagged forward stepwise", csr = "Complete subset regression",
-             relaxed_lasso = "Relaxed lasso", best_subset = "Best subset",
-             bicreg = "BMA (bicreg)")
-long <- do.call(rbind, lapply(intersect(names(methods), names(res)), function(m) {
-  data.frame(p = res$p, snr = res$snr, rho = res$rho, beta_type = res$beta_type,
-             method = m, diff = res[[m]] - res$fsr)
-}))
-long <- long[!is.na(long$diff), ]
-
-summ <- aggregate(diff ~ p + snr + method, long, function(z) {
-  c(mean = mean(z), half = 1.96 * sd(z) / sqrt(length(z)), n = length(z))
-})
-summ <- cbind(summ[1:3], as.data.frame(summ$diff))
-dir.create("figures", showWarnings = FALSE)
 write.csv(summ, "results/summary.csv", row.names = FALSE)
 
 fmt_table <- function(pp) {
   s <- summ[summ$p == pp, ]
   snrs <- sort(unique(s$snr))
-  head <- paste0("| Method | ", paste0("SNR ", snrs, collapse = " | "), " |")
+  head <- paste0("| Comparator | ", paste0("SNR ", snrs, collapse = " | "), " |")
   rule <- paste0("|---|", strrep("---|", length(snrs)))
-  rows <- vapply(intersect(names(methods), unique(s$method)), function(m) {
+  rows <- vapply(names(methods), function(m) {
     cells <- vapply(snrs, function(v) {
-      r <- s[s$method == m & s$snr == v, ]
-      sprintf("%+.3f ± %.3f", r$mean, r$half)
+      r <- s[s$comparator == m & s$snr == v, ]
+      sprintf("%+.4f ± %.4f", r$mean, r$half)
     }, "")
     paste0("| ", methods[[m]], " | ", paste(cells, collapse = " | "), " |")
   }, "")
-  r <- res[res$p == pp, ]
-  title <- sprintf(paste("**p = %d** (n = 100; %d replications per SNR, pooled over",
-                         "correlations %s and coefficient pattern%s %s)"),
-                   pp, max(s$n), paste(sort(unique(r$rho)), collapse = ", "),
-                   if (length(unique(r$beta_type)) > 1) "s" else "",
-                   paste(sort(unique(r$beta_type)), collapse = " and "))
+  title <- sprintf("**p = %d** (%d paired draws per SNR)", pp, unique(s$n))
   c(title, "", head, rule, rows)
 }
 
 block <- c("<!-- results:start -->",
-           "Relative test error minus forward stepwise's, paired by replication",
-           "(mean ± 95% CI half-width; negative = better than forward stepwise).",
+           "Each entry is the relative test error of the equal-weight beam average",
+           "minus the comparator's error. Negative values favor the beam average.",
+           "The ± gives the half-width of a pointwise 95% Monte Carlo interval.",
            "")
 for (pp in sort(unique(summ$p))) block <- c(block, fmt_table(pp), "")
-block <- c(block, "![Relative test error vs forward stepwise](figures/rte.png)",
+# At the weakest signal, compare with ignoring the predictors. Since the
+# response variance is sigma^2 (1 + SNR), estimating its mean on n training
+# observations multiplies the unconditional risk of zero by (1 + 1/n).
+weak <- res[res$snr == min(res$snr), ]
+zero <- 1 + unique(weak$snr)
+mean_risk <- zero * (1 + 1 / unique(weak$n))
+beam <- tapply(weak$beam_avg, weak$p, mean)
+block <- c(block, "![Paired differences in relative test error](figures/rte.png)", "",
+           sprintf("At SNR %g the beam average scores %.4f with 20 predictors and %.4f with 100.",
+                   unique(weak$snr), beam["20"], beam["100"]),
+           sprintf("Predicting the known population mean of zero scores %.4f.", zero),
+           sprintf("Predicting the training mean has expected error %.4f, or (1 + SNR)(1 + 1/n).",
+                   mean_risk),
            "<!-- results:end -->")
 
 readme <- readLines("README.md")
 a <- grep("<!-- results:start -->", readme, fixed = TRUE)
 b <- grep("<!-- results:end -->", readme, fixed = TRUE)
+stopifnot(length(a) == 1, length(b) == 1, a < b)
 writeLines(c(readme[seq_len(a - 1)], block, readme[-seq_len(b)]), "README.md")
 
-summ$label <- factor(methods[summ$method], levels = methods)
-g <- ggplot(summ, aes(factor(snr), mean, colour = label, group = label)) +
-  geom_hline(yintercept = 0, colour = "grey50") +
-  geom_pointrange(aes(ymin = mean - half, ymax = mean + half),
-                  position = position_dodge(width = 0.6), size = 0.25) +
-  facet_wrap(~ p, labeller = label_both) +
-  # Complete subset regression reaches +1.9 at high SNR and would flatten
-  # every other method; the table carries its full values.
-  coord_cartesian(ylim = c(-0.08, 0.12)) +
-  labs(x = "Signal-to-noise ratio", colour = NULL,
-       y = "Relative test error minus forward stepwise's",
-       caption = "Complete subset regression is off scale at SNR 1 and 6; see the table.") +
-  theme_minimal(base_size = 11) +
-  theme(legend.position = "bottom") +
-  guides(colour = guide_legend(nrow = 3))
-ggsave("figures/rte.png", g, width = 9, height = 5.5, dpi = 150, bg = "white")
-cat("wrote results/summary.csv, figures/rte.png, README results block\n")
+summ$label <- factor(methods[summ$comparator], levels = rev(methods))
+summ$SNR <- paste("SNR", summ$snr)
+summ$dimension <- paste(summ$p, "predictors")
+summ$dimension <- factor(summ$dimension, levels = unique(summ$dimension))
+g <- ggplot(summ, aes(mean, label)) +
+  geom_vline(xintercept = 0, colour = "grey55") +
+  geom_segment(aes(x = mean - half, xend = mean + half, yend = label),
+               linewidth = 0.7, colour = "#276687") +
+  geom_point(size = 2, colour = "#114263") +
+  facet_grid(SNR ~ dimension, switch = "y") +
+  labs(title = "When does averaging the beam lower prediction error?",
+       subtitle = "Negative values favor the equal-weight beam average.",
+       x = "Relative test error of beam average minus comparator", y = NULL,
+       caption = "Points show paired means. Lines show pointwise 95% Monte Carlo intervals.") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank(),
+        strip.text = element_text(face = "bold"),
+        strip.text.y.left = element_text(angle = 0),
+        strip.placement = "outside",
+        axis.text = element_text(colour = "grey20"),
+        plot.title.position = "plot",
+        plot.caption.position = "plot",
+        plot.caption = element_text(hjust = 0))
+ggsave("figures/rte.png", g, width = 9, height = 7, dpi = 150, bg = "white")
